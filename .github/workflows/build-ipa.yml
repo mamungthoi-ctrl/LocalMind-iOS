@@ -1,0 +1,93 @@
+name: Build LocalMind iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    name: Build Unsigned iOS IPA (arm64)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Xcode version
+        run: |
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Download official llama.cpp XCFramework (b5046)
+        run: |
+          mkdir -p Vendor
+          curl -fSL -o llama-xcframework.zip \
+            "https://github.com/ggml-org/llama.cpp/releases/download/b5046/llama-b5046-xcframework.zip"
+          unzip -q llama-xcframework.zip -d Vendor_tmp
+          FOUND_XCF=$(find Vendor_tmp -maxdepth 3 -name "llama.xcframework" -type d | head -n 1)
+          if [ -z "$FOUND_XCF" ]; then
+            echo "ERROR: llama.xcframework not found inside downloaded zip!"
+            find Vendor_tmp -maxdepth 4
+            exit 1
+          fi
+          mv "$FOUND_XCF" Vendor/llama.xcframework
+          rm -rf Vendor_tmp llama-xcframework.zip
+
+          # Detect whether the ios-arm64 llama.framework binary is static or dynamic
+          BIN_PATH=$(find Vendor/llama.xcframework/ios-arm64 -maxdepth 3 -name "llama" -type f | head -n 1)
+          echo "Inspecting framework binary: $BIN_PATH"
+          BIN_INFO=$(file "$BIN_PATH")
+          echo "$BIN_INFO"
+          if echo "$BIN_INFO" | grep -qi "archive"; then
+            echo "Detected static framework -> disabling embed in project.yml"
+            sed -i '' 's/embed: true/embed: false/g' project.yml
+          else
+            echo "Detected dynamic framework -> keeping embed: true"
+          fi
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build LocalMind.app (Release, iphoneos arm64, unsigned)
+        run: |
+          xcodebuild \
+            -project LocalMind.xcodeproj \
+            -scheme LocalMind \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package Unsigned IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/LocalMind.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: LocalMind.app not found at $APP_PATH"
+            find build -maxdepth 5
+            exit 1
+          fi
+
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/LocalMind.app
+          rm -rf build/ipa/Payload/LocalMind.app/_CodeSignature
+
+          cd build/ipa
+          zip -qry ../../LocalMind-iOS-unsigned.ipa Payload
+          cd ../..
+          ls -lh LocalMind-iOS-unsigned.ipa
+
+      - name: Upload LocalMind IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LocalMind-iOS-unsigned-IPA
+          path: LocalMind-iOS-unsigned.ipa
+          retention-days: 30
