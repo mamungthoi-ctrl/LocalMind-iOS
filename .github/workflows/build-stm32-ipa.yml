@@ -8,6 +8,9 @@ on:
       - '.github/workflows/build-stm32-ipa.yml'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-stm32-ipa:
     name: Build Unsigned STM32Link IPA (arm64)
@@ -61,16 +64,7 @@ jobs:
           zip -qry ../../../STM32Link-iOS.ipa Payload
           cd ../../..
           ls -lh STM32Link-iOS.ipa
-
-      - name: Publish STM32Link-iOS.ipa to GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: stm32link-v1.0.0
-          name: STM32Link iOS v1.0.0 (Direct IPA Download)
-          files: STM32Link-iOS.ipa
-          overwrite_files: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          cp STM32Link-iOS.ipa ../STM32Link-iOS.ipa
 
       - name: Upload STM32Link IPA Artifact
         uses: actions/upload-artifact@v4
@@ -78,3 +72,12 @@ jobs:
           name: STM32Link-iOS-IPA
           path: STM32Link-iOS.ipa
           retention-days: 30
+
+      - name: Commit STM32Link-iOS.ipa back to repo root for instant download
+        run: |
+          cd ..
+          git config user.name "STM32Link Builder"
+          git config user.email "builder@stm32link.local"
+          git add -f STM32Link-iOS.ipa
+          git commit -m "chore: update built STM32Link-iOS.ipa [skip ci]" || true
+          git push origin HEAD:main || true
