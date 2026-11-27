@@ -1,0 +1,80 @@
+name: Build STM32Link iOS IPA
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'STM32Link/**'
+      - '.github/workflows/build-stm32-ipa.yml'
+  workflow_dispatch:
+
+jobs:
+  build-stm32-ipa:
+    name: Build Unsigned STM32Link IPA (arm64)
+    runs-on: macos-15
+    defaults:
+      run:
+        working-directory: STM32Link
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build STM32Link.app (Release, iphoneos arm64, unsigned)
+        run: |
+          xcodebuild \
+            -project STM32Link.xcodeproj \
+            -scheme STM32Link \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            build
+
+      - name: Package Unsigned STM32Link IPA
+        run: |
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/STM32Link.app"
+          if [ ! -d "$APP_PATH" ]; then
+            echo "ERROR: STM32Link.app not found at $APP_PATH"
+            find build -maxdepth 5
+            exit 1
+          fi
+
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/STM32Link.app
+          rm -rf build/ipa/Payload/STM32Link.app/_CodeSignature
+
+          cd build/ipa
+          zip -qry ../../../STM32Link-iOS.ipa Payload
+          cd ../../..
+          ls -lh STM32Link-iOS.ipa
+
+      - name: Publish STM32Link-iOS.ipa to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: stm32link-v1.0.0
+          name: STM32Link iOS v1.0.0 (Direct IPA Download)
+          files: STM32Link-iOS.ipa
+          overwrite_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload STM32Link IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: STM32Link-iOS-IPA
+          path: STM32Link-iOS.ipa
+          retention-days: 30
