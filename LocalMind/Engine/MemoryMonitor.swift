@@ -1,5 +1,5 @@
 import Foundation
-import os.proc
+import os
 
 /// Monitors live iOS process memory headroom so 4GB RAM devices (iPhone 11/12 and older)
 /// can safely run local GGUF models without unexpected Jetsam termination.
