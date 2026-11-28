@@ -44,15 +44,13 @@ struct MessageAttachment: Identifiable, Codable, Equatable {
         height: Int? = nil
     ) {
         self.id = id
-        self.kind = roleKind(kind)
+        self.kind = kind
         self.fileName = fileName
         self.relativePath = relativePath
         self.extractedContext = extractedContext
         self.width = width
         self.height = height
     }
-
-    private func roleKind(_ k: AttachmentKind) -> AttachmentKind { k }
 
     var fileURL: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
