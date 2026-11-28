@@ -3,20 +3,38 @@ import UIKit
 import CoreImage
 import CoreImage.CIFilterBuiltins
 
-/// Multi-engine AI Image Generation Service for LocalMind AI:
-/// 1. Automatic Vietnamese -> English Neural Translation (MyMemory Neural MT + Pollinations OpenAI LLM + local dictionary)
-/// 2. Official Black Forest Labs FLUX.1-schnell GPU Cluster (`black-forest-labs-flux-1-schnell.hf.space` Gradio v5 API)
-/// 3. Backup FLUX.1-merged & Pollinations Flux servers
-/// 4. LM Link LAN Server generator (`/v1/images/generations`)
-/// 5. 100% Offline Apple Metal Procedural Art (only when explicitly selected or device has zero internet)
+/// Multi-engine AI Image Generation Service integrating `Open-Generative-AI-main`:
+/// - Open-Generative-AI Cinema Camera & Lens Prompt Compiler (`buildNanoBananaPrompt` from `src/lib/promptUtils.js`)
+/// - Automatic Vietnamese -> English Neural Prompt Translation
+/// - Official Black Forest Labs `FLUX.1-dev` (28-step high-precision portrait & human anatomy engine) + `FLUX.1-schnell`
+/// - `MuapiClient` (`https://api.muapi.ai/api/v1/{endpoint}` + `/api/v1/predictions/{id}/result` polling from `src/lib/muapi.js`)
+/// - Local `sd.cpp` / `Wan2GP` / `LM Link` LAN Server support (`Z-Image Turbo/Base`, `Realistic Vision v5.1`, `DreamShaper 8`, `Anything v5`, `SDXL`)
 @MainActor
 final class ImageGeneratorService: ObservableObject {
     @Published var gallery: [GeneratedImageItem] = []
     @Published var isGeneratingImage: Bool = false
     @Published var statusText: String = ""
-    @Published var selectedStyle: ImageGenStyle = .auto
-    @Published var selectedAspectRatio: ImageAspectRatio = .square
+
+    // Open-Generative-AI Studio Controls
+    @Published var selectedModel: OpenGenImageModel = .fluxDevPortrait
+    @Published var selectedStyle: ImageGenStyle = .photorealistic
+    @Published var selectedAspectRatio: ImageAspectRatio = .classicPortrait
     @Published var selectedEngine: ImageGenEngineMode = .autoHybrid
+
+    // Cinema Camera Rig (from Open-Generative-AI promptUtils.js)
+    @Published var selectedCamera: CinemaCameraBody = .fullFrameCine
+    @Published var selectedLens: CinemaLensType = .swirlBokehPortrait
+    @Published var selectedFocalLength: CinemaFocalLength = .mm85
+    @Published var selectedAperture: CinemaAperture = .f1_4
+
+    // Advanced Diffusion Parameters (from Open-Generative-AI ImageStudio.js)
+    @Published var negativePrompt: String = "deformed face, ugly, bad anatomy, disfigured, mutated hands, extra fingers, missing fingers, asymmetrical eyes, cross-eyed, blurry, low quality, watermark, oversaturated"
+    @Published var inferenceSteps: Int = 28
+    @Published var guidanceScale: Double = 3.5
+    @Published var seed: Int = -1
+    @Published var muapiKey: String {
+        didSet { UserDefaults.standard.set(muapiKey, forKey: "localmind.opengen.muapi_key") }
+    }
 
     private let galleryFileURL: URL
     private let imagesDirectory: URL
@@ -25,6 +43,7 @@ final class ImageGeneratorService: ObservableObject {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         self.galleryFileURL = docs.appendingPathComponent("generated_gallery.json")
         self.imagesDirectory = docs.appendingPathComponent("GeneratedImages", isDirectory: true)
+        self.muapiKey = UserDefaults.standard.string(forKey: "localmind.opengen.muapi_key") ?? ""
         try? FileManager.default.createDirectory(at: imagesDirectory, withIntermediateDirectories: true)
         loadGallery()
     }
@@ -46,7 +65,6 @@ final class ImageGeneratorService: ObservableObject {
         let trimmed = userText.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
 
-        // Explicit slash commands
         let slashPrefixes = ["/image ", "/img ", "/draw ", "/ve ", "/taoanh "]
         for prefix in slashPrefixes {
             if lower.hasPrefix(prefix) {
@@ -55,7 +73,6 @@ final class ImageGeneratorService: ObservableObject {
             }
         }
 
-        // Natural Vietnamese & English image generation triggers (ordered longest-first so prefixes strip cleanly)
         let naturalPrefixes = [
             "hãy tạo cho tôi một bức tranh về ",
             "hãy tạo cho tôi một bức ảnh về ",
@@ -122,7 +139,6 @@ final class ImageGeneratorService: ObservableObject {
             if lower.hasPrefix(prefix) {
                 var remainder = String(trimmed.dropFirst(prefix.count))
                     .trimmingCharacters(in: CharacterSet(charactersIn: " :,-.").union(.whitespacesAndNewlines))
-                // Strip leading filler words like "về " if present
                 if remainder.lowercased().hasPrefix("về ") {
                     remainder = String(remainder.dropFirst(3)).trimmingCharacters(in: .whitespacesAndNewlines)
                 }
@@ -132,14 +148,41 @@ final class ImageGeneratorService: ObservableObject {
         return nil
     }
 
+    // MARK: - Open-Generative-AI Cinema Camera Prompt Builder (`buildNanoBananaPrompt`)
+
+    /// Compiles a rich cinematic & portrait prompt using Open-Generative-AI's camera/lens/focal/aperture rules.
+    func compileOpenGenPrompt(englishBasePrompt: String, model: OpenGenImageModel, style: ImageGenStyle) -> String {
+        var parts: [String] = [englishBasePrompt]
+
+        // Apply model-specific portrait / realism tuning
+        parts.append(model.modelQualityModifier)
+
+        // Apply Cinema Camera & Lens optics (ported from `Open-Generative-AI-main/src/lib/promptUtils.js`)
+        if let cam = selectedCamera.promptFragment {
+            parts.append(cam)
+        }
+        if let lens = selectedLens.promptFragment {
+            parts.append("\(lens) \(selectedFocalLength.promptFragment)")
+        }
+        parts.append(selectedAperture.promptFragment)
+
+        // Apply style suffix
+        if style != .auto {
+            parts.append(style.promptSuffix)
+        } else {
+            parts.append("cinematic lighting, natural color science, high dynamic range, professional photography, ultra-detailed, 8K resolution")
+        }
+
+        return parts.joined(separator: ", ")
+    }
+
     // MARK: - Vietnamese -> English Neural Prompt Translator
 
-    /// Translates any Vietnamese image description into a precise English prompt so FLUX.1 / SDXL follows every single detail.
     static func translatePromptToEnglish(_ rawPrompt: String) async -> String {
         let cleaned = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return "masterpiece digital illustration" }
+        guard !cleaned.isEmpty else { return "masterpiece portrait photography" }
 
-        // 1. Primary: MyMemory Neural Machine Translation API (vi -> en, fast JSON response)
+        // 1. Primary: MyMemory Neural Machine Translation API (vi -> en)
         if let translated = try? await translateViaMyMemory(cleaned),
            !translated.isEmpty,
            translated.lowercased() != cleaned.lowercased() {
@@ -152,7 +195,7 @@ final class ImageGeneratorService: ObservableObject {
             return llmTranslated
         }
 
-        // 3. Offline fallback: comprehensive Vietnamese phrase & keyword translation
+        // 3. Offline fallback
         return translateVietnameseOffline(cleaned)
     }
 
@@ -191,7 +234,7 @@ final class ImageGeneratorService: ObservableObject {
             "messages": [
                 [
                     "role": "system",
-                    "content": "You are an expert AI image prompt translator. Translate the user's Vietnamese image description into an accurate, detailed English prompt for FLUX.1 image generation. Keep every subject, action, color, object, setting, and detail requested by the user. Reply with ONLY the English prompt."
+                    "content": "You are an expert AI photography prompt translator from Open Generative AI. Translate the user's Vietnamese image description into an accurate, detailed English prompt. For human subjects, include natural facial symmetry, expressive eyes, natural skin texture, and flattering lighting while keeping every detail requested by the user. Reply with ONLY the English prompt."
                 ],
                 [
                     "role": "user",
@@ -235,19 +278,20 @@ final class ImageGeneratorService: ObservableObject {
         let chosenStyle = style ?? selectedStyle
         let chosenRatio = aspectRatio ?? selectedAspectRatio
         let chosenEngine = engineMode ?? selectedEngine
+        let chosenModel = selectedModel
         let dims = chosenRatio.dimensions
 
-        // Clean any accidental "🎨 Tạo ảnh AI:" prefix if passed from history
-        let cleanUserPrompt = Self.detectImagePrompt(from: prompt) ?? prompt.replacingOccurrences(of: "🎨 Tạo ảnh AI:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUserPrompt = Self.detectImagePrompt(from: prompt)
+            ?? prompt.replacingOccurrences(of: "🎨 Tạo ảnh AI:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         isGeneratingImage = true
-        statusText = "Đang dịch & phân tích chi tiết yêu cầu của bạn..."
+        statusText = "Đang dịch & biên dịch ống kính Open-Generative-AI..."
         defer {
             isGeneratingImage = false
             statusText = ""
         }
 
-        // Step 1: Translate Vietnamese prompt into accurate English + apply style suffix
+        // Step 1: Translate Vietnamese -> English & compile Cinema Camera prompt
         let englishCore: String
         if let custom = customEnhancedPrompt, !custom.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             englishCore = custom
@@ -255,37 +299,75 @@ final class ImageGeneratorService: ObservableObject {
             englishCore = await Self.translatePromptToEnglish(cleanUserPrompt)
         }
 
-        let finalPrompt = chosenStyle == .auto
-            ? "\(englishCore), highly detailed, sharp focus, 8k resolution"
-            : "\(englishCore), \(chosenStyle.promptSuffix)"
+        let finalPrompt = compileOpenGenPrompt(
+            englishBasePrompt: englishCore,
+            model: chosenModel,
+            style: chosenStyle
+        )
 
         var generatedUIImage: UIImage?
-        var actualEngineName = "FLUX.1-schnell AI"
+        var actualEngineName = chosenModel.shortBadge
 
-        // 1. Try LM Link server if explicitly selected
-        if chosenEngine == .lmLinkServer && lmLinkConfig.isEnabled {
-            statusText = "Đang kết nối LM Link Server để dựng ảnh..."
-            if let img = try? await requestLMLinkImage(prompt: finalPrompt, width: dims.width, height: dims.height, config: lmLinkConfig) {
-                generatedUIImage = img
-                actualEngineName = "LM Link GPU"
+        // 1. Try MuAPI Cloud Studio (`https://api.muapi.ai`) if key is provided or MuAPI mode selected
+        let cleanMuKey = muapiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanMuKey.isEmpty && (chosenEngine == .muapiStudio || chosenModel == .muapiMidjourneyV7 || chosenModel == .muapiImagen4 || chosenModel == .muapiQwenImage) {
+            statusText = "Đang kết xuất trên MuAPI Studio (\(chosenModel.shortBadge))..."
+            if let muImg = try? await requestMuapiImage(
+                endpoint: chosenModel.muapiEndpoint,
+                prompt: finalPrompt,
+                aspectRatio: chosenRatio.apiString,
+                seed: seed,
+                apiKey: cleanMuKey
+            ) {
+                generatedUIImage = muImg
+                actualEngineName = "OpenGen • \(chosenModel.shortBadge)"
             }
         }
 
-        // 2. Try Real FLUX.1 & SDXL Diffusion Servers when in Auto Hybrid or Cloud Flux mode
-        if generatedUIImage == nil && (chosenEngine == .autoHybrid || chosenEngine == .cloudFlux) {
-            // 2A. Official Black Forest Labs FLUX.1-schnell Gradio GPU Cluster (Highest prompt accuracy!)
-            statusText = "Đang vẽ ảnh bằng FLUX.1-schnell GPU (\(dims.width)×\(dims.height))..."
-            if let fluxImg = try? await requestGradioFluxSchnell(
-                spaceBaseURL: "https://black-forest-labs-flux-1-schnell.hf.space",
-                prompt: finalPrompt,
-                width: dims.width,
-                height: dims.height
-            ) {
-                generatedUIImage = fluxImg
-                actualEngineName = "FLUX.1-schnell (Black Forest Labs)"
+        // 2. Try Local PC `sd.cpp` / `Wan2GP` / `LM Link` Server if selected
+        if generatedUIImage == nil && chosenEngine == .lmLinkServer && lmLinkConfig.isEnabled {
+            statusText = "Đang kết xuất qua sd.cpp / LM Link Server trên PC..."
+            if let img = try? await requestLMLinkImage(prompt: finalPrompt, width: dims.width, height: dims.height, config: lmLinkConfig) {
+                generatedUIImage = img
+                actualEngineName = "PC sd.cpp • \(chosenModel.shortBadge)"
+            }
+        }
+
+        // 3. Try Open-Generative-AI Free Cloud GPU Cluster (FLUX.1-dev 28-Step Portrait Pro + FLUX.1-schnell)
+        if generatedUIImage == nil && chosenEngine != .offlineMetal {
+            // 3A. Try 28-Step FLUX.1-dev FIRST when user wants high-quality human portraits (much better faces & hands!)
+            if chosenModel != .fluxSchnell {
+                let stepsToUse = max(16, min(35, inferenceSteps))
+                let cfgToUse = max(2.0, min(7.0, guidanceScale))
+                statusText = "Đang vẽ chân dung độ nét cao bằng FLUX.1-Dev (\(stepsToUse) steps)..."
+                if let devImg = try? await requestGradioFluxDev(
+                    spaceBaseURL: "https://black-forest-labs-flux-1-dev.hf.space",
+                    prompt: finalPrompt,
+                    width: dims.width,
+                    height: dims.height,
+                    guidanceScale: cfgToUse,
+                    steps: stepsToUse
+                ) {
+                    generatedUIImage = devImg
+                    actualEngineName = "FLUX.1-Dev (\(stepsToUse) Steps • \(chosenModel.shortBadge))"
+                }
             }
 
-            // 2B. Backup Hugging Face FLUX.1-merged Space if primary is busy
+            // 3B. Fast FLUX.1-schnell Official GPU Cluster (1024x1024)
+            if generatedUIImage == nil {
+                statusText = "Đang kết xuất trên cụm GPU FLUX.1-Schnell (\(dims.width)×\(dims.height))..."
+                if let fluxImg = try? await requestGradioFluxSchnell(
+                    spaceBaseURL: "https://black-forest-labs-flux-1-schnell.hf.space",
+                    prompt: finalPrompt,
+                    width: dims.width,
+                    height: dims.height
+                ) {
+                    generatedUIImage = fluxImg
+                    actualEngineName = "FLUX.1-Schnell • \(chosenModel.shortBadge)"
+                }
+            }
+
+            // 3C. Backup FLUX.1-merged Space
             if generatedUIImage == nil {
                 statusText = "Đang chuyển sang cụm GPU FLUX.1 dự phòng..."
                 if let backupFlux = try? await requestGradioFluxSchnell(
@@ -295,11 +377,11 @@ final class ImageGeneratorService: ObservableObject {
                     height: dims.height
                 ) {
                     generatedUIImage = backupFlux
-                    actualEngineName = "FLUX.1-merged GPU"
+                    actualEngineName = "FLUX.1-Merged GPU"
                 }
             }
 
-            // 2C. Backup Pollinations Flux/Turbo with translated English prompt
+            // 3D. Backup Pollinations Flux with translated English prompt
             if generatedUIImage == nil {
                 statusText = "Đang kết xuất qua cụm Flux Cloud..."
                 if let pollImg = try? await requestPollinationsFlux(
@@ -313,15 +395,8 @@ final class ImageGeneratorService: ObservableObject {
             }
         }
 
-        // 3. Only use Offline Metal Art if explicitly chosen OR if the iPhone is completely offline
+        // 4. Offline Metal fallback only when device has no internet or Offline mode is chosen
         if generatedUIImage == nil {
-            if chosenEngine == .cloudFlux {
-                throw NSError(
-                    domain: "LocalMind.ImageGen",
-                    code: -2,
-                    userInfo: [NSLocalizedDescriptionKey: "Không thể kết nối tới máy chủ FLUX.1. Hãy kiểm tra kết nối Wi-Fi/4G và thử lại."]
-                )
-            }
             statusText = "Không có mạng Internet — đang vẽ nền nghệ thuật Offline bằng Apple Metal..."
             generatedUIImage = await renderOfflineMetalArt(
                 originalPrompt: cleanUserPrompt,
@@ -330,7 +405,7 @@ final class ImageGeneratorService: ObservableObject {
                 width: dims.width,
                 height: dims.height
             )
-            actualEngineName = "Apple Metal Offline (Không có mạng)"
+            actualEngineName = "Apple Metal Offline"
         }
 
         guard let finalImage = generatedUIImage,
@@ -388,7 +463,117 @@ final class ImageGeneratorService: ObservableObject {
         saveGallery()
     }
 
-    // MARK: - Official FLUX.1-schnell Gradio v5 GPU Client
+    // MARK: - Open-Generative-AI MuAPI Client (`src/lib/muapi.js` + `generationLifecycle.js`)
+
+    private func requestMuapiImage(
+        endpoint: String,
+        prompt: String,
+        aspectRatio: String,
+        seed: Int,
+        apiKey: String
+    ) async throws -> UIImage {
+        let baseURL = "https://api.muapi.ai"
+        guard let submitURL = URL(string: "\(baseURL)/api/v1/\(endpoint)") else {
+            throw URLError(.badURL)
+        }
+
+        var payload: [String: Any] = [
+            "prompt": prompt,
+            "aspect_ratio": aspectRatio
+        ]
+        if seed != -1 {
+            payload["seed"] = seed
+        }
+
+        var req = URLRequest(url: submitURL)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 25.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+        req.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (submitData, submitResp) = try await URLSession.shared.data(for: req)
+        guard let httpSubmit = submitResp as? HTTPURLResponse,
+              (200...299).contains(httpSubmit.statusCode),
+              let submitJson = try JSONSerialization.jsonObject(with: submitData) as? [String: Any] else {
+            throw URLError(.badServerResponse)
+        }
+
+        // Check if image URL returned directly
+        if let directURLStr = extractMuapiImageURL(from: submitJson),
+           let directURL = URL(string: directURLStr) {
+            let (imgData, _) = try await URLSession.shared.data(from: directURL)
+            if let img = UIImage(data: imgData) { return img }
+        }
+
+        // Otherwise poll `/api/v1/predictions/{requestId}/result` (ported from `generationLifecycle.js`)
+        guard let requestId = (submitJson["request_id"] as? String) ?? (submitJson["id"] as? String),
+              let pollURL = URL(string: "\(baseURL)/api/v1/predictions/\(requestId)/result") else {
+            throw URLError(.cannotParseResponse)
+        }
+
+        for _ in 1...40 {
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            var pollReq = URLRequest(url: pollURL)
+            pollReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            pollReq.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+
+            guard let (pollData, pollResp) = try? await URLSession.shared.data(for: pollReq),
+                  let httpPoll = pollResp as? HTTPURLResponse,
+                  (200...299).contains(httpPoll.statusCode),
+                  let pollJson = try? JSONSerialization.jsonObject(with: pollData) as? [String: Any] else {
+                continue
+            }
+
+            let status = (pollJson["status"] as? String)?.lowercased() ?? ""
+            if ["completed", "succeeded", "success"].contains(status) {
+                if let imgURLStr = extractMuapiImageURL(from: pollJson),
+                   let imgURL = URL(string: imgURLStr) {
+                    let (imgData, _) = try await URLSession.shared.data(from: imgURL)
+                    if let img = UIImage(data: imgData) { return img }
+                }
+                break
+            } else if ["failed", "error", "cancelled", "canceled"].contains(status) {
+                break
+            }
+        }
+        throw URLError(.timedOut)
+    }
+
+    private func extractMuapiImageURL(from json: [String: Any]) -> String? {
+        if let outputs = json["outputs"] as? [String], let first = outputs.first {
+            return first
+        }
+        if let url = json["url"] as? String {
+            return url
+        }
+        if let outputObj = json["output"] as? [String: Any], let url = outputObj["url"] as? String {
+            return url
+        }
+        return nil
+    }
+
+    // MARK: - Official FLUX.1-Dev 28-Step Portrait Pro Client
+
+    private func requestGradioFluxDev(
+        spaceBaseURL: String,
+        prompt: String,
+        width: Int,
+        height: Int,
+        guidanceScale: Double,
+        steps: Int
+    ) async throws -> UIImage {
+        let chosenSeed = seed == -1 ? 0 : seed
+        let randomize = (seed == -1)
+        return try await executeGradioCall(
+            spaceBaseURL: spaceBaseURL,
+            endpoint: "/infer",
+            dataArray: [prompt, chosenSeed, randomize, width, height, guidanceScale, steps],
+            timeout: 45.0
+        )
+    }
+
+    // MARK: - Official FLUX.1-Schnell Gradio v5 GPU Client
 
     private func requestGradioFluxSchnell(
         spaceBaseURL: String,
@@ -396,21 +581,27 @@ final class ImageGeneratorService: ObservableObject {
         width: Int,
         height: Int
     ) async throws -> UIImage {
-        guard let callURL = URL(string: "\(spaceBaseURL)/gradio_api/call/infer") else {
+        let chosenSeed = seed == -1 ? 0 : seed
+        let randomize = (seed == -1)
+        return try await executeGradioCall(
+            spaceBaseURL: spaceBaseURL,
+            endpoint: "/infer",
+            dataArray: [prompt, chosenSeed, randomize, width, height, 4],
+            timeout: 35.0
+        )
+    }
+
+    private func executeGradioCall(
+        spaceBaseURL: String,
+        endpoint: String,
+        dataArray: [Any],
+        timeout: TimeInterval
+    ) async throws -> UIImage {
+        guard let callURL = URL(string: "\(spaceBaseURL)/gradio_api/call\(endpoint)") else {
             throw URLError(.badURL)
         }
 
-        let payload: [String: Any] = [
-            "data": [
-                prompt,
-                0,
-                true,
-                width,
-                height,
-                4
-            ]
-        ]
-
+        let payload: [String: Any] = ["data": dataArray]
         var callReq = URLRequest(url: callURL)
         callReq.httpMethod = "POST"
         callReq.timeoutInterval = 15.0
@@ -426,12 +617,12 @@ final class ImageGeneratorService: ObservableObject {
             throw URLError(.badServerResponse)
         }
 
-        guard let streamURL = URL(string: "\(spaceBaseURL)/gradio_api/call/infer/\(eventID)") else {
+        guard let streamURL = URL(string: "\(spaceBaseURL)/gradio_api/call\(endpoint)/\(eventID)") else {
             throw URLError(.badURL)
         }
 
         var streamReq = URLRequest(url: streamURL)
-        streamReq.timeoutInterval = 40.0
+        streamReq.timeoutInterval = timeout
         streamReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)", forHTTPHeaderField: "User-Agent")
 
         let (streamData, streamResp) = try await URLSession.shared.data(for: streamReq)
@@ -441,7 +632,6 @@ final class ImageGeneratorService: ObservableObject {
             throw URLError(.badServerResponse)
         }
 
-        // Parse SSE lines for `data: [{"path": ..., "url": "..."}]`
         var extractedFileURL: URL?
         for line in streamText.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -483,13 +673,13 @@ final class ImageGeneratorService: ObservableObject {
     // MARK: - Backup Pollinations Flux Generator
 
     private func requestPollinationsFlux(prompt: String, width: Int, height: Int) async throws -> UIImage {
-        let seed = Int.random(in: 10000...999999)
+        let actualSeed = seed == -1 ? Int.random(in: 10000...999999) : seed
         var allowed = CharacterSet.urlPathAllowed
         allowed.remove(charactersIn: "/?&=+#%")
-        let encodedPrompt = prompt.addingPercentEncoding(withAllowedCharacters: allowed) ?? "detailed+illustration"
+        let encodedPrompt = prompt.addingPercentEncoding(withAllowedCharacters: allowed) ?? "detailed+portrait"
 
         for modelName in ["flux", "turbo"] {
-            let urlString = "https://image.pollinations.ai/prompt/\(encodedPrompt)?width=\(width)&height=\(height)&seed=\(seed)&nologo=true&model=\(modelName)"
+            let urlString = "https://image.pollinations.ai/prompt/\(encodedPrompt)?width=\(width)&height=\(height)&seed=\(actualSeed)&nologo=true&model=\(modelName)"
             guard let url = URL(string: urlString) else { continue }
 
             var request = URLRequest(url: url)
@@ -507,7 +697,7 @@ final class ImageGeneratorService: ObservableObject {
         throw URLError(.badServerResponse)
     }
 
-    // MARK: - LM Link Local Server Image Generator
+    // MARK: - LM Link / Local `sd.cpp` Server Image Generator
 
     private func requestLMLinkImage(prompt: String, width: Int, height: Int, config: LMLinkConfig) async throws -> UIImage {
         var cleanBase = config.baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -518,6 +708,10 @@ final class ImageGeneratorService: ObservableObject {
 
         let payload: [String: Any] = [
             "prompt": prompt,
+            "negative_prompt": negativePrompt,
+            "steps": inferenceSteps,
+            "cfg_scale": guidanceScale,
+            "seed": seed,
             "n": 1,
             "size": "\(width)x\(height)",
             "response_format": "b64_json"
@@ -525,7 +719,7 @@ final class ImageGeneratorService: ObservableObject {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 45
+        req.timeoutInterval = 60
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         if !config.apiKey.isEmpty {
             req.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
@@ -576,7 +770,6 @@ final class ImageGeneratorService: ObservableObject {
                 let baseImage = renderer.image { context in
                     let cg = context.cgContext
 
-                    // 1. Multi-stop atmospheric sky / backdrop gradient
                     let colorSpace = CGColorSpaceCreateDeviceRGB()
                     let gradColors = palette.map { $0.cgColor } as CFArray
                     let locations: [CGFloat] = [0.0, 0.48, 1.0]
@@ -589,7 +782,6 @@ final class ImageGeneratorService: ObservableObject {
                         )
                     }
 
-                    // 2. Starfield / atmospheric bokeh particles
                     let starCount = style == .cyberpunk ? 110 : 75
                     for i in 0..<starCount {
                         let px = CGFloat.random(in: 0...size.width)
@@ -604,7 +796,6 @@ final class ImageGeneratorService: ObservableObject {
                         }
                     }
 
-                    // 3. Celestial body
                     let orbCenter = CGPoint(
                         x: size.width * CGFloat.random(in: 0.32...0.68),
                         y: size.height * CGFloat.random(in: 0.24...0.42)
@@ -624,14 +815,12 @@ final class ImageGeneratorService: ObservableObject {
                         height: orbRadius * 2
                     ))
 
-                    // 4. Scene Foreground Geometry
                     if lower.contains("city") || lower.contains("phố") || lower.contains("cyber") || lower.contains("neon") || style == .cyberpunk {
                         Self.drawCyberpunkCityscape(in: cg, size: size, palette: palette)
                     } else {
                         Self.drawLayeredMountainLandscape(in: cg, size: size, palette: palette)
                     }
 
-                    // 5. Reflective water / mist horizon at bottom
                     let horizonY = size.height * 0.78
                     let waterRect = CGRect(x: 0, y: horizonY, width: size.width, height: size.height - horizonY)
                     cg.setFillColor(palette[0].withAlphaComponent(0.55).cgColor)
@@ -646,7 +835,6 @@ final class ImageGeneratorService: ObservableObject {
                         cg.fill(CGRect(x: x, y: y, width: lineW, height: 1.8))
                     }
 
-                    // 6. Watermark badge
                     let caption = "LocalMind Offline Metal • \(style.rawValue)"
                     let attrs: [NSAttributedString.Key: Any] = [
                         .font: UIFont.systemFont(ofSize: 13, weight: .semibold),
@@ -814,9 +1002,11 @@ final class ImageGeneratorService: ObservableObject {
             ("bãi biển", "tropical beach with waves"),
             ("ngọn núi", "majestic mountain peak"),
             ("khu rừng", "lush mystical forest"),
-            ("cô gái", "beautiful young woman"),
-            ("chàng trai", "handsome young man"),
-            ("em bé", "cute child"),
+            ("cô gái", "beautiful young woman portrait, symmetrical face, natural skin texture"),
+            ("người phụ nữ", "elegant woman portrait, natural facial features"),
+            ("chàng trai", "handsome young man portrait, sharp jawline"),
+            ("đàn ông", "man portrait, realistic facial details"),
+            ("em bé", "cute child portrait"),
             ("con mèo", "cute cat"),
             ("chú mèo", "cute cat"),
             ("mèo cam", "orange tabby cat"),
