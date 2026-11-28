@@ -259,22 +259,19 @@ struct MessageBubbleView: View {
                     }
                     .buttonStyle(.plain)
 
-                    if let onRegen = onRegenerateImage {
+                    if let onRegen = onRegenerateImage, !att.extractedContext.isEmpty {
                         Button {
-                            onRegen(att.fileName)
+                            onRegen(att.extractedContext)
                         } label: {
-                            Label("Phóng to", systemImage: "arrow.up.left.and.arrow.down.right")
+                            Label("Vẽ lại", systemImage: "arrow.clockwise")
                                 .font(.caption2.weight(.semibold))
-                                .foregroundColor(.purple)
+                                .foregroundColor(Color(red: 0.85, green: 0.65, blue: 1.0))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(Color.purple.opacity(0.16))
+                                .background(Color.purple.opacity(0.18))
                                 .clipShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .simultaneousGesture(TapGesture().onEnded {
-                            fullscreenImage = uiImage
-                        })
                     }
                 }
             }
