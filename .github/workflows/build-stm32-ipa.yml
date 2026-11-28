@@ -80,4 +80,4 @@ jobs:
           git config user.email "builder@stm32link.local"
           git add -f STM32Link-iOS.ipa
           git commit -m "chore: update built STM32Link-iOS.ipa [skip ci]" || true
-          git push origin HEAD:main || true
+          git push origin HEAD:"${GITHUB_REF_NAME}" || true

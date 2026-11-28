@@ -1,5 +1,12 @@
 # STM32Link — Điều khiển & Giám sát STM32 qua Hotspot từ iPhone
 
+> **Bản 1.1 – Đồ án sạc ắc quy PV (B-G474E-DPOW1).** App đọc dòng trạng thái firmware gửi mỗi giây qua cổng COM ảo của ST-LINK (115200 bps):
+> `Vpv=5720mV Ipv=280mA Ppv=1600mW d=2404 Vbat=11420mV BULK SOC=0 SAFE=0x00 G=699W/m2 | SW1=0 NA1=0 VR=0 | OUT(PA4=0 PA5=1 PA6=0 PC0=1)`
+>
+> - Tab **Sạc PV**: sơ đồ khối tấm pin → boost MPPT → ắc quy, SOC và giai đoạn sạc, 6 số liệu, đồ thị 3 phút (U_PV, I_PV, P_PV, G, V_bat, SOC) có vạch ngưỡng của firmware, cảnh báo lỗi / mất dữ liệu.
+> - Tab **Bảo vệ & PLC**: 4 relay gửi PLC (PA4 ALARM, PA5 BAT_LOW → I0.0, PA6 BAT_FULL → I0.1, PC0 PV_OK → I0.2), ngõ vào kích tay SW1/NA1/VR5k, các bit SAFE, ngưỡng sạc, nhật ký sự kiện.
+> - Firmware chỉ gửi dữ liệu, không nhận lệnh, nên đã bỏ các nút công tắc / PWM / macro. Chế độ giả lập trong `server.py` phát đúng định dạng dòng của board để thử khi chưa cắm mạch.
+
 Kiến trúc hệ thống:
 
 ```text

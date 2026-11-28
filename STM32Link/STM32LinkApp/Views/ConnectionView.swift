@@ -176,23 +176,27 @@ struct ConnectionView: View {
                 Button {
                     client.openSerialPort(port: "MOCK", baudrate: selectedBaudrate, mock: true)
                 } label: {
-                    Label("Bật chế độ giả lập STM32 (Test không cần mạch)", systemImage: "waveform.badge.plus")
+                    Label("Giả lập board sạc PV (test không cần mạch)", systemImage: "waveform.badge.plus")
                 }
                 .disabled(!client.connectionState.isConnected)
             }
         } header: {
             Text("Điều khiển cổng COM / UART trên Laptop")
+        } footer: {
+            Text("Board B-G474E-DPOW1: chọn cổng COM của ST-LINK (\"STMicroelectronics STLink Virtual COM Port\" trong Device Manager), 115200 bps. Firmware gửi 1 dòng trạng thái mỗi giây; cổng này chạy song song được với STM32CubeMonitor.")
         }
     }
 
     private var architectureGuideSection: some View {
         Section("Sơ đồ kết nối hệ thống") {
             VStack(alignment: .leading, spacing: 6) {
-                Text("[ STM32 ]  ◀─ USB (COM/UART) ─▶  [ Laptop Python ]")
-                Text("                                              ▲")
-                Text("                                           Hotspot")
-                Text("                                              ▼")
-                Text("                                      [ App STM32Link ]")
+                Text("[ Tấm pin ] → [ B-G474E-DPOW1 ] → [ Ắc quy 12 V ]")
+                Text("                   │ USB ST-LINK (COM, 115200)")
+                Text("                   ▼")
+                Text("            [ Laptop: server.py ]")
+                Text("                   ▲ Hotspot / Wi-Fi (WebSocket 8765)")
+                Text("                   ▼")
+                Text("            [ App STM32Link (iPhone) ]")
             }
             .font(.system(size: 11, design: .monospaced))
             .foregroundColor(.secondary)

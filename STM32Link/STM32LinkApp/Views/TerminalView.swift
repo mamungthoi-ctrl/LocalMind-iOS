@@ -23,7 +23,7 @@ struct TerminalView: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 5) {
                             if client.terminalEntries.isEmpty {
-                                Text("Chưa có dữ liệu UART. Hãy kết nối tới Laptop Server và mở cổng COM.")
+                                Text("Chưa có dữ liệu UART. Hãy kết nối tới Laptop Server và mở cổng COM của ST-LINK (115200 bps).\nFirmware board sạc PV chỉ gửi dữ liệu, lệnh gửi từ đây sẽ không có tác dụng.")
                                     .font(.system(.caption, design: .monospaced))
                                     .foregroundColor(.gray)
                                     .padding(16)

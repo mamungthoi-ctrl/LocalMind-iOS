@@ -45,37 +45,26 @@ final class STM32Client: ObservableObject {
     @Published var selectedChartKey: String? = nil
     @Published var terminalEntries: [TerminalEntry] = []
 
-    // Persistent Controls
-    @Published var switches: [SwitchControlItem] {
-        didSet { saveJSON(switches, key: switchesKey) }
-    }
-    @Published var sliders: [SliderControlItem] {
-        didSet { saveJSON(sliders, key: slidersKey) }
-    }
-    @Published var macros: [MacroButtonItem] {
-        didSet { saveJSON(macros, key: macrosKey) }
-    }
+    // Board sac PV (B-G474E-DPOW1): dong trang thai moi nhat, cua so 3 phut, su kien
+    @Published var pv: PVStatus? = nil
+    @Published var pvHistory: [PVStatus] = []
+    @Published var pvEvents: [PVEvent] = []
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var urlSession: URLSession?
     private var pingTimer: Timer?
     private var reconnectTask: Task<Void, Never>?
-    private var lastSliderSendTime: [UUID: Date] = [:]
     private var manuallyDisconnected = false
 
     private let configKey = "stm32link.config.v1"
-    private let switchesKey = "stm32link.switches.v1"
-    private let slidersKey = "stm32link.sliders.v1"
-    private let macrosKey = "stm32link.macros.v1"
 
     private let maxHistoryPoints = 100
     private let maxTerminalLines = 400
+    private let pvWindow: TimeInterval = 180     // 3 phut, giong HMI CubeMonitor
+    private let maxEvents = 100
 
     init() {
         self.config = Self.loadJSON(ServerConnectionConfig.self, key: "stm32link.config.v1") ?? .default
-        self.switches = Self.loadJSON([SwitchControlItem].self, key: "stm32link.switches.v1") ?? SwitchControlItem.defaults
-        self.sliders = Self.loadJSON([SliderControlItem].self, key: "stm32link.sliders.v1") ?? SliderControlItem.defaults
-        self.macros = Self.loadJSON([MacroButtonItem].self, key: "stm32link.macros.v1") ?? MacroButtonItem.defaults
     }
 
     // MARK: - Connection Lifecycle
@@ -165,38 +154,6 @@ final class STM32Client: ObservableObject {
         appendTerminal(.tx, trimmed)
     }
 
-    func toggleSwitch(id: UUID) {
-        guard let idx = switches.firstIndex(where: { $0.id == id }) else { return }
-        switches[idx].isOn.toggle()
-        let cmd = switches[idx].isOn ? switches[idx].onCommand : switches[idx].offCommand
-        sendRawCommand(cmd)
-    }
-
-    func updateSlider(id: UUID, newValue: Double, forceSend: Bool = false) {
-        guard let idx = sliders.firstIndex(where: { $0.id == id }) else { return }
-        sliders[idx].value = newValue
-
-        let now = Date()
-        if !forceSend, let last = lastSliderSendTime[id], now.timeIntervalSince(last) < 0.06 {
-            return
-        }
-        lastSliderSendTime[id] = now
-
-        let intVal = Int(newValue.rounded())
-        let cmd = "\(sliders[idx].commandPrefix)\(intVal)"
-        sendRawCommand(cmd)
-    }
-
-    func sendEmergencyStop() {
-        for idx in switches.indices {
-            switches[idx].isOn = false
-        }
-        for idx in sliders.indices {
-            sliders[idx].value = sliders[idx].minValue
-        }
-        sendRawCommand("STOP")
-    }
-
     func requestPortList() {
         sendEnvelope(["type": "list_ports"])
     }
@@ -222,12 +179,17 @@ final class STM32Client: ObservableObject {
         sensorOrder.removeAll()
         sensors.removeAll()
         selectedChartKey = nil
+        pvHistory.removeAll()
     }
 
-    func resetControlsToDefaults() {
-        switches = SwitchControlItem.defaults
-        sliders = SliderControlItem.defaults
-        macros = MacroButtonItem.defaults
+    func clearEvents() {
+        pvEvents.removeAll()
+    }
+
+    /// Du lieu board sac cu hon 3,5 s (firmware gui 1 dong/giay) -> coi nhu mat du lieu.
+    func pvIsStale(at now: Date = Date()) -> Bool {
+        guard let last = pv?.timestamp else { return true }
+        return now.timeIntervalSince(last) > 3.5
     }
 
     // MARK: - Internal WebSocket Messaging
@@ -290,7 +252,11 @@ final class STM32Client: ObservableObject {
               let type = json["type"] as? String else {
             // Raw non-JSON fallback
             appendTerminal(.rx, text)
-            ingestParsedValues(UARTParser.parseNumericValues(from: text))
+            if let status = PVStatus.parse(text) {
+                ingestPV(status)
+            } else {
+                ingestParsedValues(UARTParser.parseNumericValues(from: text))
+            }
             return
         }
 
@@ -311,6 +277,11 @@ final class STM32Client: ObservableObject {
             let raw = (json["raw"] as? String) ?? ""
             if !raw.isEmpty {
                 appendTerminal(.rx, raw)
+            }
+            // Dong trang thai board sac PV: tu doc (SAFE dang hex, chu giai doan sac), bo qua ban parse chung cua server
+            if let status = PVStatus.parse(raw) {
+                ingestPV(status)
+                break
             }
             var parsedValues: [String: Double] = [:]
             if let parsedDict = json["parsed"] as? [String: Any] {
@@ -375,6 +346,48 @@ final class STM32Client: ObservableObject {
                     selectedChartKey = key
                 }
             }
+        }
+    }
+
+    private func ingestPV(_ s: PVStatus) {
+        if let old = pv {
+            if old.stage != s.stage {
+                addEvent(.info, "Giai đoạn sạc: \(old.stage.rawValue) → \(s.stage.rawValue)")
+            }
+            for flag in SafeFlag.all where (s.safe & flag.bit) != (old.safe & flag.bit) {
+                let on = (s.safe & flag.bit) != 0
+                let level: PVEventLevel = on ? (flag.bit == 0x08 ? .warning : .alarm) : .info
+                addEvent(level, (on ? "Bảo vệ: " : "Hết lỗi: ") + flag.text)
+            }
+            let outs: [(Bool, Bool, String, PVEventLevel)] = [
+                (old.alarm, s.alarm, "Relay PA4 ALARM", .alarm),
+                (old.batLow, s.batLow, "Relay PA5 BAT_LOW (PLC I0.0)", .warning),
+                (old.batFull, s.batFull, "Relay PA6 BAT_FULL (PLC I0.1)", .info),
+                (old.pvOK, s.pvOK, "Relay PC0 PV_OK (PLC I0.2)", .info)
+            ]
+            for (was, now, name, level) in outs where was != now {
+                addEvent(now ? level : .info, "\(name) \(now ? "BẬT" : "TẮT")")
+            }
+            let ins: [(Bool, Bool, String)] = [(old.sw1, s.sw1, "SW1 (PC1)"), (old.na1, s.na1, "NA1 (PF1)"), (old.vr, s.vr, "VR5k (PC9)")]
+            for (was, now, name) in ins where was != now {
+                addEvent(.info, "Kích tay \(name) = \(now ? 1 : 0)")
+            }
+        } else {
+            addEvent(.info, "Bắt đầu nhận dữ liệu từ board sạc PV")
+        }
+
+        pv = s
+        pvHistory.append(s)
+        let cutoff = s.timestamp.addingTimeInterval(-pvWindow)
+        if let firstKeep = pvHistory.firstIndex(where: { $0.timestamp >= cutoff }), firstKeep > 0 {
+            pvHistory.removeFirst(firstKeep)
+        }
+    }
+
+    private func addEvent(_ level: PVEventLevel, _ text: String) {
+        pvEvents.insert(PVEvent(time: Date(), level: level, text: text), at: 0)
+        if pvEvents.count > maxEvents {
+            pvEvents.removeLast(pvEvents.count - maxEvents)
         }
     }
 

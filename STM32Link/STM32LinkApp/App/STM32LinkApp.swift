@@ -10,13 +10,13 @@ struct STM32LinkApp: App {
             TabView(selection: $selectedTab) {
                 DashboardView(client: client, selectedTab: $selectedTab)
                     .tabItem {
-                        Label("Dashboard", systemImage: "gauge.with.dots.needle.67percent")
+                        Label("Sạc PV", systemImage: "sun.max.fill")
                     }
                     .tag(0)
 
-                ControlsView(client: client)
+                StatusView(client: client)
                     .tabItem {
-                        Label("Điều khiển", systemImage: "switch.2")
+                        Label("Bảo vệ & PLC", systemImage: "shield.lefthalf.filled")
                     }
                     .tag(1)
 

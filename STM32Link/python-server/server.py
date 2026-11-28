@@ -215,23 +215,32 @@ class STM32Bridge:
                     break
 
     async def _run_mock_stm32(self):
-        t = 0.0
+        """Gia lap board sac PV (B-G474E-DPOW1): cung dinh dang dong log_status() cua firmware, 1 dong/giay."""
+        t = 0
+        vbat = 12.30
         try:
             while self.mock_mode:
-                temp = round(27.5 + 1.8 * math.sin(t / 6.0) + random.uniform(-0.15, 0.15), 2)
-                hum = round(62.0 + 3.0 * math.cos(t / 8.0) + random.uniform(-0.3, 0.3), 1)
-                volt = round(3.30 + random.uniform(-0.03, 0.03), 2)
-                rpm = round(self.mock_state.get("PWM1", 0.0) * 28.0 + random.uniform(-8, 8), 0)
-                rpm = max(0.0, rpm)
-                line = f"TEMP={temp},HUM={hum},VOLT={volt},RPM={int(rpm)}"
+                cloud = (t // 45) % 3 == 2                    # cu ~2 phut co 45 s may che
+                g = max(0, int((180 if cloud else 700) + 60 * math.sin(t / 20.0) + random.uniform(-10, 10)))
+                voc_check = t % 60 == 59                        # firmware dung boost 100 ms moi 60 s de do Voc
+                charging = g > 120 and not voc_check
+                ppv = 15.0 * g / 1000.0 * 0.75 if charging else 0.0
+                vpv = (5.55 + random.uniform(-0.05, 0.05)) if charging else 6.6 * min(1.0, 0.85 + g / 4000.0)
+                ipv = ppv / vpv if charging else 0.0
+                d = 2524 + random.randint(-20, 20) if charging else 2524
+                vbat = min(14.4, vbat + (0.00005 * ppv if charging else -0.00003))
+                soc = max(0, min(100, int((vbat - 11.70) / (12.82 - 11.70) * 100)))
+                line = (f"Vpv={int(vpv * 1000)}mV Ipv={int(ipv * 1000)}mA Ppv={int(ppv * 1000)}mW d={d} "
+                        f"Vbat={int(vbat * 1000)}mV {'BULK' if charging else 'OFF'} SOC={soc} SAFE=0x00 G={g}W/m2 "
+                        f"| SW1=0 NA1=0 VR=0 | OUT(PA4=0 PA5={1 if soc <= 30 else 0} PA6=0 PC0={1 if g > 120 else 0})")
                 await self.broadcast({
                     "type": "rx",
                     "raw": line,
-                    "parsed": {"TEMP": temp, "HUM": hum, "VOLT": volt, "RPM": rpm},
+                    "parsed": parse_uart_line(line),
                     "ts": time.time(),
                 })
-                t += 1.0
-                await asyncio.sleep(0.8)
+                t += 1
+                await asyncio.sleep(1.0)
         except asyncio.CancelledError:
             pass
 

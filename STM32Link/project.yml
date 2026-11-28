@@ -27,8 +27,8 @@ targets:
       path: STM32LinkApp/Info.plist
       properties:
         CFBundleDisplayName: STM32Link
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "1.1.0"
+        CFBundleVersion: "2"
         LSRequiresIPhoneOS: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
