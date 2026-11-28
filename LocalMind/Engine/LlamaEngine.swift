@@ -14,9 +14,9 @@ enum LlamaEngineError: LocalizedError {
         case .modelFileMissing:
             return "Không tìm thấy tệp model .gguf trên máy."
         case .failedToLoadModel:
-            return "Không thể nạp model GGUF. Tệp có thể bị lỗi hoặc vượt quá RAM khả dụng (4GB)."
+            return "Không thể nạp model GGUF. Tệp có thể bị lỗi hoặc vượt quá RAM khả dụng."
         case .failedToCreateContext:
-            return "Không thể khởi tạo ngữ cảnh (KV Cache). Hãy thử giảm Context Length xuống 512 hoặc 1024."
+            return "Không thể khởi tạo ngữ cảnh (KV Cache). Hãy thử giảm Context Length xuống 1024 hoặc 512."
         case .modelNotLoaded:
             return "Chưa có model AI nào được nạp. Hãy chọn hoặc tải một model GGUF trước."
         case .promptTooLong(let tokens, let maxContext):
@@ -34,8 +34,8 @@ struct GenerationProgress: Sendable {
     let contextCapacity: Int
 }
 
-/// Thread-safe on-device GGUF inference engine built on llama.cpp with Metal GPU acceleration
-/// and memory-safe defaults for 4GB RAM iPhones (iPhone 11 / 12 and older).
+/// Thread-safe on-device GGUF inference engine built on llama.cpp with Metal GPU acceleration,
+/// anti-repetition Min-P/Penalties sampler, Thinking (`<think>`) reasoning support, and Vision/File context injection.
 actor LlamaEngine {
     private var model: OpaquePointer?
     private var context: OpaquePointer?
@@ -44,12 +44,11 @@ actor LlamaEngine {
 
     private(set) var loadedModelURL: URL?
     private(set) var loadedModelName: String?
-    private(set) var loadedContextLength: Int = 1024
+    private(set) var loadedContextLength: Int = 2048
     private(set) var loadedGPULayers: Int = 99
     private(set) var isGenerating: Bool = false
 
     private var cancelRequested: Bool = false
-
     private let batchCapacity: Int32 = 256
 
     deinit {
@@ -195,10 +194,13 @@ actor LlamaEngine {
         let reservedForGen = min(max(128, settings.maxOutputTokens / 2), nCtx / 2)
         let maxPromptTokens = max(64, nCtx - reservedForGen)
 
-        // Trim older turns automatically so 4GB devices with 1024 ctx never overflow
+        let effectiveSystemPrompt = buildEffectiveSystemPrompt(settings: settings)
+
+        // Trim older turns automatically so 4GB devices never overflow context
         let promptTokens = buildFittingPromptTokens(
             messages: messages,
-            systemPrompt: settings.systemPrompt,
+            systemPrompt: effectiveSystemPrompt,
+            thinkingEnabled: settings.thinkingModeEnabled,
             model: validModel,
             vocab: validVocab,
             maxPromptTokens: maxPromptTokens
@@ -260,16 +262,26 @@ actor LlamaEngine {
             )
         }
 
-        // 2. Build sampler chain from user settings (Temperature, Top-K, Top-P)
+        // 2. Build enhanced sampler chain (Repeat Penalty + Min-P + Top-K + Top-P + Temperature)
         let chainParams = llama_sampler_chain_default_params()
         guard let sampler = llama_sampler_chain_init(chainParams) else {
             throw LlamaEngineError.decodeFailed(code: -1)
         }
         defer { llama_sampler_free(sampler) }
 
+        let repeatPenalty = Float(max(1.0, min(1.5, settings.repeatPenalty)))
+        if repeatPenalty > 1.01 {
+            llama_sampler_chain_add(
+                sampler,
+                llama_sampler_init_penalties(64, repeatPenalty, 0.0, 0.05)
+            )
+        }
+
         if settings.temperature <= 0.01 {
             llama_sampler_chain_add(sampler, llama_sampler_init_greedy())
         } else {
+            let minP = Float(max(0.01, min(0.5, settings.minP)))
+            llama_sampler_chain_add(sampler, llama_sampler_init_min_p(minP, 1))
             llama_sampler_chain_add(sampler, llama_sampler_init_top_k(Int32(max(1, settings.topK))))
             llama_sampler_chain_add(sampler, llama_sampler_init_top_p(Float(min(1.0, max(0.05, settings.topP))), 1))
             llama_sampler_chain_add(sampler, llama_sampler_init_temp(Float(settings.temperature)))
@@ -310,7 +322,7 @@ actor LlamaEngine {
                 pendingEmitText.append(decoded)
             }
 
-            // Stream smoothly (~35ms batching keeps SwiftUI layout crisp on iPhone 11/12)
+            // Stream smoothly (~35ms batching keeps SwiftUI layout crisp)
             if !pendingEmitText.isEmpty && (now.timeIntervalSince(lastEmitTime) >= 0.035 || generatedTokens <= 3) {
                 let genElapsed = max(0.001, now.timeIntervalSince(firstTokenDate ?? overallStart))
                 let tps = Double(generatedTokens) / genElapsed
@@ -375,34 +387,46 @@ actor LlamaEngine {
 
     // MARK: - Prompt Templating & Tokenization
 
+    private func buildEffectiveSystemPrompt(settings: GenerationSettings) -> String {
+        var base = settings.customInstructionsEnabled
+            ? settings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            : GenerationSettings.defaultSystemPrompt
+
+        if settings.thinkingModeEnabled {
+            base += "\nKhi trả lời, hãy suy nghĩ và phân tích từng bước bên trong cặp thẻ <think>...</think> trước khi đưa ra câu trả lời chính thức cho người dùng."
+        }
+        return base
+    }
+
     private func buildFittingPromptTokens(
         messages: [ChatMessage],
         systemPrompt: String,
+        thinkingEnabled: Bool,
         model: OpaquePointer,
         vocab: OpaquePointer,
         maxPromptTokens: Int
     ) -> [llama_token] {
-        // Keep only non-empty user/assistant turns
-        let history = messages.filter { $0.role != .system && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        // Keep only non-empty user/assistant turns (or turns with attachments)
+        let history = messages.filter { msg in
+            msg.role != .system && (!msg.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !msg.attachments.isEmpty)
+        }
 
-        // Start with full history and progressively drop oldest turns if over budget
         var dropCount = 0
         while true {
             let slice = Array(history.dropFirst(dropCount))
             let formatted = formatChatPrompt(
                 systemPrompt: systemPrompt,
                 messages: slice,
+                thinkingEnabled: thinkingEnabled,
                 model: model
             )
             let tokens = tokenize(text: formatted, vocab: vocab, addSpecial: true)
             if tokens.count <= maxPromptTokens || slice.count <= 1 {
                 if tokens.count > maxPromptTokens {
-                    // Hard-truncate keeping the tail (most recent instruction)
                     return Array(tokens.suffix(maxPromptTokens))
                 }
                 return tokens
             }
-            // Drop oldest 2 messages (1 Q&A pair) when possible to maintain alternating roles
             dropCount += (slice.count > 2 ? 2 : 1)
         }
     }
@@ -410,6 +434,7 @@ actor LlamaEngine {
     private func formatChatPrompt(
         systemPrompt: String,
         messages: [ChatMessage],
+        thinkingEnabled: Bool,
         model: OpaquePointer
     ) -> String {
         var allMessages: [(role: String, content: String)] = []
@@ -417,8 +442,31 @@ actor LlamaEngine {
         if !trimmedSystem.isEmpty {
             allMessages.append(("system", trimmedSystem))
         }
-        for msg in messages {
-            allMessages.append((msg.role.rawValue, msg.content))
+
+        for (index, msg) in messages.enumerated() {
+            var fullContent = msg.content
+            // Append offline Vision OCR/Scene or Document extraction from attachments
+            for att in msg.attachments where !att.extractedContext.isEmpty {
+                fullContent += "\n\n\(att.extractedContext)"
+            }
+            // Strip old <think> blocks from previous assistant turns so they don't bloat context
+            if msg.role == .assistant {
+                let parsed = msg.parsedThinkingAndAnswer
+                if !parsed.answer.isEmpty {
+                    fullContent = parsed.answer
+                }
+            }
+            // For Qwen3 models, support native /think or /no_think control on the last user message
+            if msg.role == .user && index == messages.count - 1 {
+                let modelLower = (loadedModelName ?? "").lowercased()
+                if modelLower.contains("qwen3") || modelLower.contains("qwen 3") {
+                    let tag = thinkingEnabled ? " /think" : " /no_think"
+                    if !fullContent.contains("/think") && !fullContent.contains("/no_think") {
+                        fullContent += tag
+                    }
+                }
+            }
+            allMessages.append((msg.role.rawValue, fullContent))
         }
 
         // Try native llama.cpp GGUF chat template first
@@ -428,7 +476,7 @@ actor LlamaEngine {
             }
         }
 
-        // Fallback to widely supported ChatML format (Qwen2.5, SmolLM2, etc.)
+        // Fallback to ChatML format
         var fallback = ""
         for item in allMessages {
             fallback += "<|im_start|>\(item.role)\n\(item.content)<|im_end|>\n"
@@ -554,8 +602,6 @@ actor LlamaEngine {
         return buffer.prefix(Int(count)).map { UInt8(bitPattern: $0) }
     }
 
-    /// Safely decodes valid UTF-8 prefix while holding incomplete trailing multi-byte sequences
-    /// (essential for Vietnamese diacritics split across BPE tokens).
     private func drainValidUTF8(from bytes: inout [UInt8]) -> String? {
         guard !bytes.isEmpty else { return nil }
 
@@ -564,7 +610,6 @@ actor LlamaEngine {
             return full
         }
 
-        // Check if dropping 1..3 trailing incomplete UTF-8 continuation/lead bytes yields a valid prefix
         for trim in 1...min(3, bytes.count) {
             let splitIndex = bytes.count - trim
             if splitIndex > 0, let prefix = String(bytes: bytes[0..<splitIndex], encoding: .utf8) {
@@ -573,7 +618,6 @@ actor LlamaEngine {
             }
         }
 
-        // Prevent unbounded buffering if a model emits genuinely malformed bytes
         if bytes.count >= 8 {
             let lossy = String(decoding: bytes, as: UTF8.self)
             bytes.removeAll(keepingCapacity: true)

@@ -32,14 +32,18 @@ targets:
       - sdk: Accelerate.framework
       - sdk: Metal.framework
       - sdk: MetalKit.framework
+      - sdk: Vision.framework
+      - sdk: PDFKit.framework
+      - sdk: PhotosUI.framework
+      - sdk: CoreImage.framework
       - sdk: Foundation.framework
       - sdk: UIKit.framework
     info:
       path: LocalMind/Info.plist
       properties:
         CFBundleDisplayName: LocalMind AI
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "1"
+        CFBundleShortVersionString: "2.0.0"
+        CFBundleVersion: "200100"
         LSRequiresIPhoneOS: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
@@ -51,8 +55,13 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        NSCameraUsageDescription: "LocalMind AI cần quyền truy cập Camera để chụp ảnh và phân tích trực tiếp bằng AI."
+        NSPhotoLibraryUsageDescription: "LocalMind AI cần quyền truy cập Thư viện Ảnh để đính kèm ảnh và lưu tranh AI."
+        NSPhotoLibraryAddUsageDescription: "LocalMind AI cần quyền để lưu các bức tranh AI đã tạo vào Thư viện Ảnh của bạn."
+        NSLocalNetworkUsageDescription: "LocalMind AI sử dụng mạng LAN để kết nối với máy chủ LM Link (LM Studio / Ollama) trên máy tính."
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: false
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
         UTImportedTypeDeclarations:
           - UTTypeIdentifier: com.ggml.gguf
             UTTypeDescription: GGUF Language Model

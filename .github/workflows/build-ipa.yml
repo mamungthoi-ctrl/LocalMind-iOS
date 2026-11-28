@@ -3,7 +3,14 @@ name: Build LocalMind iOS IPA
 on:
   push:
     branches: [ main, master ]
+    paths:
+      - 'LocalMind/**'
+      - 'project.yml'
+      - '.github/workflows/build-ipa.yml'
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-ipa:
@@ -91,3 +98,11 @@ jobs:
           name: LocalMind-iOS-unsigned-IPA
           path: LocalMind-iOS-unsigned.ipa
           retention-days: 30
+
+      - name: Commit LocalMind-iOS-unsigned.ipa back to repo root for instant download
+        run: |
+          git config user.name "LocalMind Builder"
+          git config user.email "builder@localmind.local"
+          git add -f LocalMind-iOS-unsigned.ipa
+          git commit -m "chore: update built LocalMind-iOS-unsigned.ipa v2.0 [skip ci]" || true
+          git push origin HEAD:main || true

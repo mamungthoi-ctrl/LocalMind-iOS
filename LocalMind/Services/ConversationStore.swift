@@ -1,6 +1,6 @@
 import Foundation
 
-/// Persists conversations and generation settings locally on-device (100% offline).
+/// Persists conversations, generation settings, and LM Link config locally on-device.
 @MainActor
 final class ConversationStore: ObservableObject {
     @Published var conversations: [Conversation] = []
@@ -8,9 +8,13 @@ final class ConversationStore: ObservableObject {
     @Published var settings: GenerationSettings {
         didSet { saveSettings() }
     }
+    @Published var lmLinkConfig: LMLinkConfig {
+        didSet { saveLMLinkConfig() }
+    }
 
     private let conversationsFileURL: URL
-    private let settingsKey = "localmind.generation.settings.v1"
+    private let settingsKey = "localmind.generation.settings.v2"
+    private let lmLinkKey = "localmind.lmlink.config.v1"
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -21,6 +25,13 @@ final class ConversationStore: ObservableObject {
             self.settings = decoded
         } else {
             self.settings = GenerationSettings.safe4GBDefaults
+        }
+
+        if let data = UserDefaults.standard.data(forKey: lmLinkKey),
+           let decoded = try? JSONDecoder().decode(LMLinkConfig.self, from: data) {
+            self.lmLinkConfig = decoded
+        } else {
+            self.lmLinkConfig = .defaultConfig
         }
 
         loadConversations()
@@ -38,7 +49,6 @@ final class ConversationStore: ObservableObject {
 
     @discardableResult
     func createNewConversation() -> Conversation {
-        // Reuse current conversation if it's already empty
         if let current = activeConversation, current.messages.isEmpty {
             return current
         }
@@ -66,6 +76,12 @@ final class ConversationStore: ObservableObject {
         saveConversations()
     }
 
+    func deleteAllConversations() {
+        conversations.removeAll()
+        createNewConversation()
+        saveConversations()
+    }
+
     func clearActiveConversation() {
         guard let idx = activeIndex else { return }
         conversations[idx].messages.removeAll()
@@ -85,10 +101,11 @@ final class ConversationStore: ObservableObject {
             if !trimmed.isEmpty {
                 let title = trimmed.count > 36 ? String(trimmed.prefix(36)) + "…" : trimmed
                 conversations[idx].title = title
+            } else if let firstAtt = message.attachments.first {
+                conversations[idx].title = firstAtt.kind == .image ? "Phân tích ảnh" : firstAtt.fileName
             }
         }
 
-        // Move active conversation to top
         if idx != 0 {
             let moved = conversations.remove(at: idx)
             conversations.insert(moved, at: 0)
@@ -96,7 +113,13 @@ final class ConversationStore: ObservableObject {
         saveConversations()
     }
 
-    func updateMessage(id: UUID, content: String, metrics: GenerationMetrics? = nil, persist: Bool = false) {
+    func updateMessage(
+        id: UUID,
+        content: String,
+        metrics: GenerationMetrics? = nil,
+        attachments: [MessageAttachment]? = nil,
+        persist: Bool = false
+    ) {
         guard let cIdx = activeIndex,
               let mIdx = conversations[cIdx].messages.firstIndex(where: { $0.id == id }) else {
             return
@@ -104,6 +127,9 @@ final class ConversationStore: ObservableObject {
         conversations[cIdx].messages[mIdx].content = content
         if let metrics = metrics {
             conversations[cIdx].messages[mIdx].metrics = metrics
+        }
+        if let attachments = attachments {
+            conversations[cIdx].messages[mIdx].attachments = attachments
         }
         conversations[cIdx].updatedAt = Date()
         if persist {
@@ -136,5 +162,10 @@ final class ConversationStore: ObservableObject {
     private func saveSettings() {
         guard let data = try? JSONEncoder().encode(settings) else { return }
         UserDefaults.standard.set(data, forKey: settingsKey)
+    }
+
+    private func saveLMLinkConfig() {
+        guard let data = try? JSONEncoder().encode(lmLinkConfig) else { return }
+        UserDefaults.standard.set(data, forKey: lmLinkKey)
     }
 }
